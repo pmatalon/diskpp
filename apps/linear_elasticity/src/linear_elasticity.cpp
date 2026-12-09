@@ -27,6 +27,7 @@
 #include <iomanip>
 #include <iostream>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <unistd.h>
 
@@ -47,7 +48,58 @@ struct run_params
     int    l;
     bool   verbose;
     bool   use_fhhos4; // -s fhhos4, or -s lu
+    bool   rigid_modes; /* -r: fhhos4 with the rotations in its near null space */
+    bool   beam;   /* -b: clamped on the boundary 2, free elsewhere, under its own weight (no exact solution: the
+                      "L2 error" is then the norm of the solution) */
+    bool   traction; /* -t: pure traction, the traction of the manufactured solution on the whole boundary of the unit
+                        square or cube (no Dirichlet face: the solution up to a rigid motion, fhhos4 with the rotations) */
 };
+
+/* -t: the outward normal of the unit square or cube at a point of its boundary, not on an edge (a quadrature point) */
+template<typename T, size_t N>
+disk::static_vector<T, N>
+unit_box_normal(const disk::point<T, N>& p)
+{
+    disk::static_vector<T, N> n = disk::static_vector<T, N>::Zero();
+    for (size_t i = 0; i < N; i++)
+    {
+        if (std::abs(p[i]) < 1e-10)
+            n(i) = -1;
+        else if (std::abs(p[i] - 1) < 1e-10)
+            n(i) = 1;
+    }
+    if (n.cwiseAbs().sum() != 1)
+        throw std::invalid_argument("-t: a boundary point not on one side of the unit square or cube");
+    return n;
+}
+
+/* -t: the traction sigma(u) n of the manufactured solution (that of the Dirichlet case: in 3D, the 2D one in the plane
+ * (x, y), u_z = 0), sigma = 2 mu eps(u) + lambda div(u) I */
+template<typename T, size_t N>
+disk::static_vector<T, N>
+manufactured_traction(const disk::point<T, N>& p, const ElasticityParameters& material_data)
+{
+    const T x = p.x(), y = p.y(), c = 1.0 / (1 + material_data.lambda);
+    Eigen::Matrix<T, 3, 3> G = Eigen::Matrix<T, 3, 3>::Zero(); /* G(i, j) = d u_i / d x_j */
+    G(0, 0) = -2 * M_PI * sin(2 * M_PI * y) * sin(2 * M_PI * x) + c * M_PI * cos(M_PI * x) * sin(M_PI * y);
+    G(0, 1) = 2 * M_PI * cos(2 * M_PI * y) * (cos(2 * M_PI * x) - 1) + c * M_PI * sin(M_PI * x) * cos(M_PI * y);
+    G(1, 0) = -2 * M_PI * cos(2 * M_PI * x) * (cos(2 * M_PI * y) - 1) + c * M_PI * cos(M_PI * x) * sin(M_PI * y);
+    G(1, 1) = 2 * M_PI * sin(2 * M_PI * x) * sin(2 * M_PI * y) + c * M_PI * sin(M_PI * x) * cos(M_PI * y);
+    const Eigen::Matrix<T, 3, 3> sigma = material_data.mu * (G + G.transpose()) + material_data.lambda * G.trace() * Eigen::Matrix<T, 3, 3>::Identity();
+    return sigma.template topLeftCorner<N, N>() * unit_box_normal(p);
+}
+
+/* -t: the traction g on the whole boundary (Neumann on every boundary id of the mesh) */
+template<typename Mesh, typename Bnd, typename Function>
+void
+add_neumann_everywhere(const Mesh& msh, Bnd& bnd, const Function& g)
+{
+    std::set<size_t> ids;
+    for (auto itor = msh.boundary_faces_begin(); itor != msh.boundary_faces_end(); itor++)
+        ids.insert(msh.boundary_id(msh.lookup(*itor)));
+    for (size_t id : ids)
+        bnd.addNeumannBC(disk::NEUMANN, id, g);
+}
 
 template<template<typename, size_t, typename> class Mesh, typename T, typename Storage>
 void
@@ -91,20 +143,39 @@ run_linear_elasticity_solver(const Mesh<T, 2, Storage>& msh,
         return result_type{fx, fy};
     };
 
+    auto load_tc = [&](const auto& p) -> result_type {
+        if (!rp.beam)
+            return load(p);
+        result_type f     = result_type::Zero();
+        f(f.size() - 1) = -1;
+        return f;
+    };
+    auto solution_tc = [&](const auto& p) -> result_type {
+        if (!rp.beam)
+            return solution(p);
+        return result_type::Zero();
+    };
+
     Bnd_type bnd(msh);
-    bnd.addDirichletEverywhere(solution);
+    if (rp.beam)
+        bnd.addDirichletBC(disk::CLAMPED, 2, solution_tc);
+    else if (rp.traction)
+        add_neumann_everywhere(msh, bnd, [&](const auto& p) -> result_type { return manufactured_traction(p, material_data); });
+    else
+        bnd.addDirichletEverywhere(solution_tc);
 
     linear_elasticity_solver<mesh_type> le(msh, bnd, material_data, rp.degree, rp.l);
     le.verbose(rp.verbose);
     le.use_fhhos4(rp.use_fhhos4);
+    le.use_rigid_modes(rp.rigid_modes);
 
     le.changeElasticityParameters(material_data);
 
-    assembly_info assembling_info = le.assemble(load);
+    assembly_info assembling_info = le.assemble(load_tc);
 
     solver_info solve_info = le.solve();
 
-    postprocess_info post_info = le.postprocess(load);
+    postprocess_info post_info = le.postprocess(load_tc);
 
     tc.toc();
 
@@ -124,7 +195,7 @@ run_linear_elasticity_solver(const Mesh<T, 2, Storage>& msh,
     }
 
     std::cout << "Discetisation h: " << disk::average_diameter(msh) << std::endl;
-    std::cout << "L2 error: " << le.compute_l2_displacement_error(solution) << std::endl;
+    std::cout << "L2 error: " << le.compute_l2_displacement_error(solution_tc) << std::endl;
 
     le.compute_continuous_displacement("depl2d.msh");
     //  le.compute_discontinuous_stress("stress2d.msh");
@@ -170,20 +241,39 @@ run_linear_elasticity_solver(const Mesh<T, 3, Storage>& msh, run_params& rp, Ela
         return result_type{fx, fy, 0};
     };
 
+    auto load_tc = [&](const auto& p) -> result_type {
+        if (!rp.beam)
+            return load(p);
+        result_type f     = result_type::Zero();
+        f(f.size() - 1) = -1;
+        return f;
+    };
+    auto solution_tc = [&](const auto& p) -> result_type {
+        if (!rp.beam)
+            return solution(p);
+        return result_type::Zero();
+    };
+
     Bnd_type bnd(msh);
-    bnd.addDirichletEverywhere(solution);
+    if (rp.beam)
+        bnd.addDirichletBC(disk::CLAMPED, 2, solution_tc);
+    else if (rp.traction)
+        add_neumann_everywhere(msh, bnd, [&](const auto& p) -> result_type { return manufactured_traction(p, material_data); });
+    else
+        bnd.addDirichletEverywhere(solution_tc);
 
     linear_elasticity_solver<mesh_type> le(msh, bnd, material_data, rp.degree, rp.l);
     le.verbose(rp.verbose);
     le.use_fhhos4(rp.use_fhhos4);
+    le.use_rigid_modes(rp.rigid_modes);
 
     le.changeElasticityParameters(material_data);
 
-    assembly_info assembling_info = le.assemble(load);
+    assembly_info assembling_info = le.assemble(load_tc);
 
     solver_info solve_info = le.solve();
 
-    postprocess_info post_info = le.postprocess(load);
+    postprocess_info post_info = le.postprocess(load_tc);
 
     tc.toc();
 
@@ -203,7 +293,7 @@ run_linear_elasticity_solver(const Mesh<T, 3, Storage>& msh, run_params& rp, Ela
     }
 
     std::cout << "Discetisation h: " << disk::average_diameter(msh) << std::endl;
-    std::cout << "L2 error: " << le.compute_l2_displacement_error(solution) << std::endl;
+    std::cout << "L2 error: " << le.compute_l2_displacement_error(solution_tc) << std::endl;
 
     le.compute_continuous_displacement("depl3d.msh");
     //  le.compute_discontinuous_stress("stress3d.msh");
@@ -223,6 +313,9 @@ main(int argc, char** argv)
     rp.l       = 0;
     rp.verbose = true;
     rp.use_fhhos4 = false;
+    rp.beam    = false;
+    rp.traction = false;
+    rp.rigid_modes = false;
 
     // Elasticity Parameters
     ElasticityParameters material_data;
@@ -232,7 +325,7 @@ main(int argc, char** argv)
 
     int ch;
 
-    while ((ch = getopt(argc, argv, "k:l:v:s:")) != -1)
+    while ((ch = getopt(argc, argv, "k:l:v:s:bL:rt")) != -1)
     {
         switch (ch)
         {
@@ -266,6 +359,14 @@ main(int argc, char** argv)
                 rp.use_fhhos4 = std::string(optarg) == "fhhos4";
                 break;
 
+            case 'b': rp.beam = true; break;
+
+            case 'r': rp.rigid_modes = true; break;
+
+            case 't': rp.traction = true; rp.rigid_modes = true; break;
+
+            case 'L': material_data.lambda = atof(optarg); break;
+
             case '?':
             default: std::cout << "wrong arguments" << std::endl; exit(1);
         }
@@ -273,6 +374,12 @@ main(int argc, char** argv)
 
     argc -= optind;
     argv += optind;
+
+    if (rp.traction && (!rp.use_fhhos4 || rp.beam))
+    {
+        std::cout << "-t: with -s fhhos4 (the direct solver does not solve the singular system), without -b" << std::endl;
+        exit(1);
+    }
 
     mesh_filename = argv[0];
 

@@ -102,6 +102,28 @@ class linear_elasticity_solver
 
     bool m_verbose;
     bool m_use_fhhos4 = false;
+    bool m_rigid_modes = false; /* fhhos4: the rotations in its near null space, not only the translations */
+
+    /* The rigid body mode i at the point p: the translations, then the rotations about the origin */
+    static disk::static_vector<scalar_type, dimension>
+    rigid_mode(size_t i, const typename mesh_type::point_type& p)
+    {
+        disk::static_vector<scalar_type, dimension> v = disk::static_vector<scalar_type, dimension>::Zero();
+        if (i < dimension)
+        {
+            v(i) = 1;
+            return v;
+        }
+        size_t r = dimension;
+        for (size_t a = 0; a < dimension; a++)
+            for (size_t b = a + 1; b < dimension; b++, r++)
+                if (r == i)
+                {
+                    v(a) = -p[b];
+                    v(b) = p[a];
+                }
+        return v;
+    }
 
     ElasticityParameters m_elas_parameters;
 
@@ -168,6 +190,12 @@ class linear_elasticity_solver
         m_use_fhhos4 = f;
     }
 
+    void
+    use_rigid_modes(bool f)
+    {
+        m_rigid_modes = f;
+    }
+
     size_t
     getDofs()
     {
@@ -216,7 +244,7 @@ class linear_elasticity_solver
               2.0 * m_elas_parameters.mu * (sg.second + stab) + m_elas_parameters.lambda * dr.second;
             if (m_use_fhhos4)
             {
-                // No static condensation: fhhos4 condenses the system itself
+                /* No static condensation: fhhos4 condenses the system itself */
                 vector_dynamic rhs        = vector_dynamic::Zero(loc.rows());
                 rhs.head(cell_rhs.size()) = cell_rhs;
                 m_assembler.assemble_uncondensed(m_msh, cl, m_bnd, loc, rhs, 2);
@@ -262,6 +290,10 @@ class linear_elasticity_solver
 
         if (m_use_fhhos4)
         {
+            /* The system before static condensation (assemble_uncondensed()): fhhos4 solves the cell and face
+             * unknowns. The vector bases are the scalar ones times each unit vector, interleaved: VectorComponents */
+            const size_t fbs = disk::vector_basis_size(m_hdi.face_degree(), dimension - 1, dimension);
+            m_cell_solution   = vector_dynamic::Zero(m_assembler.RHS_T.size());
 #ifdef HAVE_FHHOS4
             fhhos4::Solver solver;
             solver.VectorComponents = dimension;
@@ -269,30 +301,101 @@ class linear_elasticity_solver
             solver.FaceDegree       = m_hdi.face_degree();
             solver.CellDegree       = m_hdi.cell_degree();
             solver.Tolerance        = 1e-10;
-            solver.Verbosity        = 1; // times, iterations
-
-            // Near null space: the interpolation of 1 on each component (one column each)
-            const size_t cbs = disk::vector_basis_size(m_hdi.cell_degree(), dimension, dimension);
-            const size_t fbs = disk::vector_basis_size(m_hdi.face_degree(), dimension - 1, dimension);
-            m_cell_solution = vector_dynamic::Zero(m_assembler.RHS_T.size());
-            matrix_dynamic near_nullspace_cells = matrix_dynamic::Zero(m_assembler.RHS_T.size(), dimension);
-            matrix_dynamic near_nullspace_faces = matrix_dynamic::Zero(systsz, dimension);
-            for (size_t c = 0; c < dimension; c++)
+            solver.Verbosity        = 1; /* times, iterations */
+            if (getenv("FHHOS4_TEST_VERBOSITY")) solver.Verbosity = atoi(getenv("FHHOS4_TEST_VERBOSITY")); /* PROTOTYPE */
+            if (getenv("FHHOS4_TEST_DOUBLE")) solver.MixedPrecision = false; /* PROTOTYPE */
+            if (getenv("FHHOS4_TEST_TOLERANCE")) solver.Tolerance = atof(getenv("FHHOS4_TEST_TOLERANCE")); /* PROTOTYPE */
+            if (getenv("FHHOS4_TEST_MAXIT")) solver.MaxIterations = atoi(getenv("FHHOS4_TEST_MAXIT")); /* PROTOTYPE */
+            if (getenv("FHHOS4_TEST_COARSE")) solver.CoarseMatrixMaxRows = atoi(getenv("FHHOS4_TEST_COARSE")); /* PROTOTYPE */
+            if (getenv("FHHOS4_TEST_VCYCLE")) solver.Cycle = fhhos4::Cycle::V; /* PROTOTYPE */
+            /* The near null space of the operator, interpolated on the bases of the cells and of the faces in the
+             * system (one column per function): the translations, and the rotations (the rigid body modes) */
+            const size_t   cbs = disk::vector_basis_size(m_hdi.cell_degree(), dimension, dimension);
+            const size_t   nm  = m_rigid_modes ? dimension * (dimension + 1) / 2 : dimension;
+            matrix_dynamic cell_modes(m_assembler.RHS_T.size(), nm), face_modes(systsz, nm);
+            for (size_t i = 0; i < nm; i++)
             {
-                for (size_t i = c; i < size_t(near_nullspace_cells.rows()); i += cbs)
-                    near_nullspace_cells(i, c) = 1;
-                for (size_t i = c; i < systsz; i += fbs)
-                    near_nullspace_faces(i, c) = 1;
+                auto   mode   = [i](const typename mesh_type::point_type& p) { return rigid_mode(i, p); };
+                size_t offset = 0;
+                for (auto& cl : m_msh)
+                {
+                    cell_modes.col(i).segment(offset, cbs) = disk::project_function(m_msh, cl, m_hdi.cell_degree(), mode, 2);
+                    offset += cbs;
+                }
+                offset = 0;
+                for (auto itor = m_msh.faces_begin(); itor != m_msh.faces_end(); itor++)
+                {
+                    if (m_bnd.is_dirichlet_face(m_msh.lookup(*itor)))
+                        continue;
+                    face_modes.col(i).segment(offset, fbs) = disk::project_function(m_msh, *itor, m_hdi.face_degree(), mode, 2);
+                    offset += fbs;
+                }
             }
-            solver.SetupSym(m_assembler.ATT, m_assembler.ATF, m_assembler.AFF, near_nullspace_cells, near_nullspace_faces);
+            /* No Dirichlet face (pure traction): the rigid body modes are the kernel of the matrix */
+            solver.SingularMatrix = m_bnd.nb_faces_dirichlet() == 0;
+            solver.SetupSym(m_assembler.ATT, m_assembler.ATF, m_assembler.AFF, cell_modes, face_modes);
             solver.Solve(m_assembler.RHS_T, m_assembler.RHS_F, m_cell_solution, m_system_solution);
+            if (getenv("FHHOS4_TEST_RESIDUAL")) /* PROTOTYPE: the condensed residual, and its part orthogonal to the modes */
+            {
+                vector_dynamic bc(systsz), Ax(systsz);
+                solver.CondenseRHS(m_assembler.RHS_T, m_assembler.RHS_F, bc);
+                solver.ApplyCondensedMatrix(m_system_solution, Ax);
+                const matrix_dynamic Q  = face_modes.householderQr().householderQ() * matrix_dynamic::Identity(systsz, nm);
+                const vector_dynamic pb = bc - Q * (Q.transpose() * bc);
+                const vector_dynamic r  = pb - Ax;
+                const vector_dynamic pr = r - Q * (Q.transpose() * r);
+                vector_dynamic v = vector_dynamic::Random(systsz).normalized(), Av(systsz);
+                double         normA = 0;
+                for (int i = 0; i < 100; i++)
+                {
+                    solver.ApplyCondensedMatrix(v, Av);
+                    normA = Av.norm();
+                    v     = Av / normA;
+                }
+                std::cout << "RESIDUAL fhhos4: |Pb - A x| / |Pb| = " << r.norm() / pb.norm()
+                          << ", |P(Pb - A x)| / |Pb| = " << pr.norm() / pb.norm()
+                          << ", eps |A| |x| / |Pb| = " << 2.2e-16 * normA * m_system_solution.norm() / pb.norm() << std::endl;
+                const auto A = solver.CondensedMatrix(); /* the residual in long double: the rounding of A x */
+                vector_dynamic rounding(systsz);
+                for (Eigen::Index i = 0; i < A.rows(); i++)
+                {
+                    long double s = pb[i];
+                    for (decltype(A)::InnerIterator it(A, i); it; ++it)
+                        s -= (long double)it.value() * m_system_solution[it.col()];
+                    rounding[i] = (double)(s - (long double)r[i]);
+                }
+                std::cout << "RESIDUAL |r_double - r_longdouble| / |Pb| = " << rounding.norm() / pb.norm() << std::endl;
+                for (size_t j = 0; j < nm; j++)
+                {
+                    solver.ApplyCondensedMatrix(Q.col(j), Av);
+                    std::cout << "RESIDUAL mode " << j << ": |A q| / |A| = " << Av.norm() / normA << ", |q^T A q| / |A| = " << std::abs(Q.col(j).dot(Av)) / normA << std::endl;
+                }
+            }
 #else
             std::cout << "DiSk++ was built without fhhos4 (-Dfhhos4_DIR=...)" << std::endl;
             exit(1);
 #endif
         }
         else
+        {
             disk::solvers::sparse_lu(m_assembler.LHS, m_assembler.RHS, m_system_solution);
+            if (getenv("FHHOS4_TEST_RESIDUAL")) /* PROTOTYPE: the residual of the direct solution, and its floor */
+            {
+                vector_dynamic v = vector_dynamic::Random(systsz).normalized();
+                double         normA = 0;
+                for (int i = 0; i < 100; i++)
+                {
+                    const vector_dynamic Av = m_assembler.LHS * v;
+                    normA                   = Av.norm();
+                    v                       = Av / normA;
+                }
+                const double normB = m_assembler.RHS.norm(), normX = m_system_solution.norm();
+                const double residual = (m_assembler.RHS - m_assembler.LHS * m_system_solution).norm();
+                std::cout << "RESIDUAL direct: |b - A x| / |b| = " << residual / normB << ", |A| = " << normA << ", |x| = " << normX
+                          << ", |b| = " << normB << ", eps |A| |x| / |b| = " << 2.2e-16 * normA * normX / normB
+                          << ", |b - A x| / (|A| |x|) = " << residual / (normA * normX) << std::endl;
+            }
+        }
 
         tc.toc();
         si.time_solver = tc.elapsed();
@@ -351,6 +454,8 @@ class linear_elasticity_solver
         return pi;
     }
 
+    /* No Dirichlet face (pure traction): the solution is defined up to a rigid motion, its L2 projection on the rigid
+     * body modes removed from the error */
     template<typename AnalyticalSolution>
     scalar_type
     compute_l2_displacement_error(const AnalyticalSolution& as)
@@ -360,7 +465,12 @@ class linear_elasticity_solver
         const size_t cbs      = disk::vector_basis_size(m_hdi.cell_degree(), dimension, dimension);
         const int    diff_deg = m_hdi.face_degree() - m_hdi.cell_degree();
         const int    di       = std::max(diff_deg, 1);
+        const size_t nm       = m_bnd.nb_faces_dirichlet() == 0 ? dimension * (dimension + 1) / 2 : 0;
 
+        std::vector<vector_dynamic> diffs;
+        std::vector<matrix_dynamic> masses, modes;
+        matrix_dynamic              gram = matrix_dynamic::Zero(nm, nm);
+        vector_dynamic              h    = vector_dynamic::Zero(nm);
         size_t cell_i = 0;
 
         for (auto& cl : m_msh)
@@ -375,7 +485,21 @@ class linear_elasticity_solver
             const vector_dynamic comp_dof = x.head(cbs);
             const vector_dynamic diff_dof = (true_dof - comp_dof);
             assert(comp_dof.size() == true_dof.size());
-            err_dof += diff_dof.dot(mass * diff_dof);
+            matrix_dynamic R(cbs, nm);
+            for (size_t i = 0; i < nm; i++)
+                R.col(i) = disk::project_function(m_msh, cl, m_hdi.cell_degree(), [i](const auto& p) { return rigid_mode(i, p); }, 2);
+            gram += R.transpose() * mass * R;
+            h += R.transpose() * mass * diff_dof;
+            diffs.push_back(diff_dof);
+            masses.push_back(mass);
+            modes.push_back(R);
+        }
+
+        const vector_dynamic rigid = nm > 0 ? vector_dynamic(gram.ldlt().solve(h)) : vector_dynamic();
+        for (size_t i = 0; i < diffs.size(); i++)
+        {
+            const vector_dynamic d = nm > 0 ? vector_dynamic(diffs[i] - modes[i] * rigid) : diffs[i];
+            err_dof += d.dot(masses[i] * d);
         }
 
         return sqrt(err_dof);
